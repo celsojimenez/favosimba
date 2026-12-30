@@ -1,11 +1,14 @@
 import { NextResponse } from 'next/server';
 import { getDatabase } from '@/db';
 import { loginWithPin } from '@/lib/authService';
+import { importDraftBoardAsFirst } from '@/lib/boardService';
 import { checkIpRateLimit, handleApiError, readJsonBody } from '@/lib/http';
-import { createSessionToken, setSessionCookie } from '@/lib/session';
+import {
+  USER_SESSION_TTL_MS,
+  createSessionToken,
+  setSessionCookie,
+} from '@/lib/session';
 import { loginBodySchema } from '@/lib/validation';
-
-const USER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function POST(req: Request) {
   const limited = checkIpRateLimit(req);
@@ -21,6 +24,10 @@ export async function POST(req: Request) {
       pin: body.pin,
     });
 
+    const importedBoard = body.draftBoard
+      ? importDraftBoardAsFirst(handle, user.userId, body.draftBoard)
+      : null;
+
     const token = createSessionToken(
       {
         kind: 'user',
@@ -29,7 +36,10 @@ export async function POST(req: Request) {
       USER_SESSION_TTL_MS,
     );
 
-    const res = NextResponse.json(user);
+    const res = NextResponse.json({
+      ...user,
+      importedBoardId: importedBoard?.id ?? null,
+    });
     setSessionCookie(res, token, Math.ceil(USER_SESSION_TTL_MS / 1000));
     return res;
   } catch (err) {

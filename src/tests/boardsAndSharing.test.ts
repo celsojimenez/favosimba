@@ -11,6 +11,7 @@ import {
   deleteBoard,
   duplicateBoard,
   getPublicBoardBySlug,
+  importDraftBoardAsFirst,
   listUserBoards,
   moveOrSwapTile,
   reorderBoards,
@@ -19,8 +20,17 @@ import {
   updateTile,
 } from '@/lib/boardService';
 import { getMinimumGridSize, isSafeHttpUrl } from '@/lib/boardShared';
-import { addTileBodySchema, httpUrlSchema, updateTileBodySchema } from '@/lib/validation';
-import { toConsolidationPayload } from '@/lib/localDraft';
+import {
+  addTileBodySchema,
+  httpUrlSchema,
+  loginBodySchema,
+  updateTileBodySchema,
+} from '@/lib/validation';
+import {
+  createEmptyDraftBoard,
+  hasDraftContent,
+  toConsolidationPayload,
+} from '@/lib/localDraft';
 
 describe('Tableros, tiles, drag & drop y compartir', () => {
   let handle: DatabaseHandle;
@@ -301,5 +311,141 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
       true,
     );
     expect(payload.isPublic).toBe(true);
+  });
+
+  it('conserva el borrador local como primer tablero al iniciar sesión y añade después los de la BD', () => {
+    const existing2 = createBoard(handle, user1Id, {
+      title: 'Segundo Existente',
+      theme: 'meadow',
+      cols: 6,
+      rows: 4,
+    });
+
+    const imported = importDraftBoardAsFirst(handle, user1Id, {
+      title: 'Borrador en curso',
+      theme: 'sunset',
+      cols: 5,
+      rows: 4,
+      isPublic: false,
+      tiles: [
+        {
+          title: 'Wikipedia',
+          url: 'https://es.wikipedia.org',
+          iconType: 'favicon',
+          iconValue: '',
+          color: '#334155',
+          rowIndex: 0,
+          colIndex: 0,
+          position: 0,
+        },
+        // Celda duplicada: se ignora sin romper la importación
+        {
+          title: 'Duplicado',
+          url: 'https://ejemplo.es',
+          iconType: 'favicon',
+          iconValue: '',
+          color: '#4f46e5',
+          rowIndex: 0,
+          colIndex: 0,
+          position: 1,
+        },
+        // Celda fuera de límites: se ignora sin romper la importación
+        {
+          title: 'Fuera',
+          url: 'https://fuera.es',
+          iconType: 'favicon',
+          iconValue: '',
+          color: '#0284c7',
+          rowIndex: 9,
+          colIndex: 9,
+          position: 2,
+        },
+      ],
+    });
+
+    const boards = listUserBoards(handle, user1Id);
+    expect(boards.map((b) => b.id)).toEqual([
+      imported.id,
+      initialBoardId,
+      existing2.id,
+    ]);
+    expect(boards.map((b) => b.position)).toEqual([0, 1, 2]);
+    expect(boards[0]?.tiles).toHaveLength(1);
+    expect(boards[0]?.tiles[0]?.title).toBe('Wikipedia');
+    expect(boards[0]?.isPublic).toBe(false);
+
+    // No altera los tableros de otro usuario
+    const user2Boards = listUserBoards(handle, user2Id);
+    expect(user2Boards).toHaveLength(1);
+    expect(user2Boards[0]?.position).toBe(0);
+  });
+
+  it('detecta cuándo un borrador local tiene contenido y valida draftBoard en login', () => {
+    const empty = createEmptyDraftBoard();
+    expect(hasDraftContent(empty)).toBe(false);
+
+    expect(hasDraftContent({ ...empty, title: 'Mis clases' })).toBe(true);
+    expect(hasDraftContent({ ...empty, theme: 'night' })).toBe(true);
+    expect(hasDraftContent({ ...empty, cols: 6 })).toBe(true);
+    expect(hasDraftContent({ ...empty, rows: 4 })).toBe(true);
+    expect(
+      hasDraftContent({
+        ...empty,
+        tiles: [
+          {
+            id: 't1',
+            title: 'RAE',
+            url: 'https://dle.rae.es',
+            iconType: 'emoji',
+            iconValue: '📚',
+            color: '#0284c7',
+            rowIndex: 0,
+            colIndex: 0,
+            position: 0,
+          },
+        ],
+      }),
+    ).toBe(true);
+
+    // Login sin borrador sigue siendo válido
+    expect(
+      loginBodySchema.safeParse({ username: 'zorro1', pin: '1234' }).success,
+    ).toBe(true);
+
+    // Login con borrador válido
+    expect(
+      loginBodySchema.safeParse({
+        username: 'zorro1',
+        pin: '1234',
+        draftBoard: toConsolidationPayload(empty, false),
+      }).success,
+    ).toBe(true);
+
+    // Login rechaza URLs peligrosas dentro del borrador
+    expect(
+      loginBodySchema.safeParse({
+        username: 'zorro1',
+        pin: '1234',
+        draftBoard: {
+          title: 'XSS',
+          theme: 'ocean',
+          cols: 7,
+          rows: 5,
+          isPublic: false,
+          tiles: [
+            {
+              title: 'Mal',
+              url: 'javascript:alert(1)',
+              iconType: 'favicon',
+              iconValue: '',
+              color: '#334155',
+              rowIndex: 0,
+              colIndex: 0,
+              position: 0,
+            },
+          ],
+        },
+      }).success,
+    ).toBe(false);
   });
 });

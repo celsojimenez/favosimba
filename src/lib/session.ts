@@ -3,6 +3,7 @@ import type { NextResponse } from 'next/server';
 import { getSessionSecret } from './env';
 
 export const SESSION_COOKIE_NAME = 'favosimba_session';
+export const USER_SESSION_TTL_MS = 70 * 60 * 1000;
 
 export type SessionInput =
   | {

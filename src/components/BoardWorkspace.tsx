@@ -24,6 +24,7 @@ import {
   clearLocalDraft,
   createEmptyDraftBoard,
   draftToBoardItem,
+  hasDraftContent,
   loadLocalDraft,
   saveLocalDraft,
   toConsolidationPayload,
@@ -76,19 +77,20 @@ export function BoardWorkspace() {
     }, 3500);
   }
 
-  async function fetchServerBoards(preferredId?: string) {
+  async function fetchServerBoards(preferredId?: string): Promise<BoardItem[]> {
     const res = await fetch('/api/boards');
-    if (!res.ok) return;
+    if (!res.ok) return [];
     const data = (await res.json()) as { boards: BoardItem[] };
     setBoards(data.boards);
     if (data.boards.length === 0) {
       setActiveBoardId('');
-      return;
+      return [];
     }
     const found = preferredId
       ? data.boards.find((b) => b.id === preferredId)
       : undefined;
     setActiveBoardId(found ? found.id : data.boards[0]!.id);
+    return data.boards;
   }
 
   useEffect(() => {
@@ -238,22 +240,46 @@ export function BoardWorkspace() {
   async function handleLogin(username: string, pin: string) {
     setBusy(true);
     setError(null);
+    const shouldImportDraft = hasDraftContent(draft);
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, pin }),
+        body: JSON.stringify({
+          username,
+          pin,
+          ...(shouldImportDraft
+            ? { draftBoard: toConsolidationPayload(draft, false) }
+            : {}),
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
         setError(data.message ?? 'No se pudo iniciar sesión.');
         return;
       }
+      const importedBoardId =
+        typeof data.importedBoardId === 'string'
+          ? data.importedBoardId
+          : undefined;
+      if (importedBoardId) {
+        clearLocalDraft();
+        setDraft(createEmptyDraftBoard());
+      }
       setUser({ userId: data.userId, username: data.username });
       setReservation(null);
       setShowLoginModal(false);
-      await fetchServerBoards();
-      showNotice(`Sesión iniciada como ${data.username}.`);
+      const loadedBoards = await fetchServerBoards(importedBoardId);
+      if (importedBoardId) {
+        const previousCount = Math.max(0, loadedBoards.length - 1);
+        showNotice(
+          previousCount > 0
+            ? `Sesión iniciada como ${data.username}. Tu borrador se ha guardado junto a tus ${previousCount} ${previousCount === 1 ? 'tablero existente' : 'tableros existentes'}.`
+            : `Sesión iniciada como ${data.username}. Tu borrador se ha guardado en tu cuenta.`,
+        );
+      } else {
+        showNotice(`Sesión iniciada como ${data.username}.`);
+      }
     } catch {
       setError('Error de conexión al iniciar sesión.');
     } finally {
@@ -840,8 +866,9 @@ export function BoardWorkspace() {
               <p>
                 Estás probando en <strong>borrador local</strong>: aún no has
                 gastado ningún nombre de usuario. Cuando quieras guardarlo o
-                compartirlo, pulsa <strong>«Crear usuario»</strong> y tu tablero
-                se migrará automáticamente.
+                compartirlo, pulsa <strong>«Crear usuario»</strong> o{' '}
+                <strong>«Iniciar sesión»</strong> y tu tablero se conservará en
+                tu cuenta.
               </p>
             </div>
             {reservation && (
@@ -1094,6 +1121,7 @@ export function BoardWorkspace() {
         <LoginModal
           busy={busy}
           error={error}
+          hasDraft={hasDraftContent(draft)}
           onSubmit={handleLogin}
           onClose={() => setShowLoginModal(false)}
         />

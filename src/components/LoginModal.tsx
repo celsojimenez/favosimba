@@ -6,6 +6,7 @@ import { PinInput } from './PinInput';
 interface LoginModalProps {
   busy: boolean;
   error: string | null;
+  hasDraft?: boolean;
   onSubmit: (username: string, pin: string) => void;
   onClose: () => void;
 }
@@ -13,6 +14,7 @@ interface LoginModalProps {
 export function LoginModal({
   busy,
   error,
+  hasDraft = false,
   onSubmit,
   onClose,
 }: LoginModalProps) {
@@ -66,6 +68,13 @@ export function LoginModal({
         </div>
 
         <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+          {hasDraft && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2.5 text-xs text-indigo-900">
+              Tu tablero borrador actual se conservará y se guardará como primer
+              tablero junto a los que ya tengas en tu cuenta.
+            </div>
+          )}
+
           <div>
             <label
               htmlFor="login-username"

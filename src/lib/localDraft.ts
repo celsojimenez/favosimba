@@ -2,6 +2,11 @@ import type { BoardItem, TileItem } from './boardShared';
 
 const DRAFT_STORAGE_KEY = 'favosimba:local_draft:v1';
 
+const DEFAULT_DRAFT_TITLE = 'Mi primer tablero';
+const DEFAULT_DRAFT_THEME = 'ocean';
+const DEFAULT_DRAFT_COLS = 7;
+const DEFAULT_DRAFT_ROWS = 5;
+
 export interface LocalDraftBoard {
   id: string;
   title: string;
@@ -15,13 +20,27 @@ export interface LocalDraftBoard {
 export function createEmptyDraftBoard(): LocalDraftBoard {
   return {
     id: 'local-draft',
-    title: 'Mi primer tablero',
-    theme: 'ocean',
-    cols: 7,
-    rows: 5,
+    title: DEFAULT_DRAFT_TITLE,
+    theme: DEFAULT_DRAFT_THEME,
+    cols: DEFAULT_DRAFT_COLS,
+    rows: DEFAULT_DRAFT_ROWS,
     tiles: [],
     updatedAt: Date.now(),
   };
+}
+
+/**
+ * Indica si el usuario ha empezado o personalizado el borrador local
+ * (tiene al menos un enlace o ha cambiado título, tema o tamaño).
+ */
+export function hasDraftContent(draft: LocalDraftBoard): boolean {
+  if (draft.tiles.length > 0) return true;
+  const trimmedTitle = draft.title.trim();
+  if (trimmedTitle !== '' && trimmedTitle !== DEFAULT_DRAFT_TITLE) return true;
+  if (draft.theme !== DEFAULT_DRAFT_THEME) return true;
+  if (draft.cols !== DEFAULT_DRAFT_COLS) return true;
+  if (draft.rows !== DEFAULT_DRAFT_ROWS) return true;
+  return false;
 }
 
 export function loadLocalDraft(): LocalDraftBoard {

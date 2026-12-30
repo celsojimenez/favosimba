@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { runImmediateTransaction, type DatabaseHandle } from '@/db';
+import type { BoardDraftInput } from './authService';
 import type { BoardItem, TileItem } from './boardShared';
 
 export type BoardErrorCode =
@@ -189,6 +190,81 @@ export function createBoard(
 
     const created = getOwnedBoardRow(handle, userId, id);
     return mapBoard(created, []);
+  });
+}
+
+/**
+ * Guarda un borrador local en la cuenta del usuario como primer tablero (position = 0),
+ * desplazando en +1 la posición de los tableros que ya tuviera guardados.
+ */
+export function importDraftBoardAsFirst(
+  handle: DatabaseHandle,
+  userId: string,
+  draft: BoardDraftInput,
+): BoardItem {
+  const now = Date.now();
+  const boardId = crypto.randomUUID();
+  const shareSlug = generateShareSlug();
+
+  return runImmediateTransaction(handle.sqlite, () => {
+    handle.sqlite
+      .prepare('UPDATE boards SET position = position + 1 WHERE user_id = ?')
+      .run(userId);
+
+    handle.sqlite
+      .prepare(
+        `INSERT INTO boards
+         (id, user_id, title, share_slug, is_public, theme, cols, rows, position, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        boardId,
+        userId,
+        draft.title,
+        shareSlug,
+        draft.isPublic ? 1 : 0,
+        draft.theme,
+        draft.cols,
+        draft.rows,
+        now,
+        now,
+      );
+
+    const insertTile = handle.sqlite.prepare(
+      `INSERT INTO tiles
+       (id, board_id, title, url, icon_type, icon_value, color, row_index, col_index, position)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    const occupied = new Set<string>();
+    for (const tile of draft.tiles) {
+      if (
+        tile.rowIndex < 0 ||
+        tile.rowIndex >= draft.rows ||
+        tile.colIndex < 0 ||
+        tile.colIndex >= draft.cols
+      ) {
+        continue;
+      }
+      const key = `${tile.rowIndex}:${tile.colIndex}`;
+      if (occupied.has(key)) continue;
+      occupied.add(key);
+
+      insertTile.run(
+        crypto.randomUUID(),
+        boardId,
+        tile.title,
+        tile.url,
+        tile.iconType,
+        tile.iconValue,
+        tile.color,
+        tile.rowIndex,
+        tile.colIndex,
+        tile.rowIndex * draft.cols + tile.colIndex,
+      );
+    }
+
+    return getUserBoard(handle, userId, boardId);
   });
 }
 

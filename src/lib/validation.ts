@@ -76,6 +76,7 @@ export const swapWordBodySchema = z
 export const loginBodySchema = z.object({
   username: usernameSchema,
   pin: pinSchema,
+  draftBoard: boardDraftSchema.optional(),
 });
 
 /**

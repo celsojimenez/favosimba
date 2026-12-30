@@ -3,14 +3,13 @@ import { getDatabase } from '@/db';
 import { consolidateReservation } from '@/lib/authService';
 import { checkIpRateLimit, handleApiError, readJsonBody } from '@/lib/http';
 import {
+  USER_SESSION_TTL_MS,
   clearSessionCookie,
   createSessionToken,
   getSessionFromRequest,
   setSessionCookie,
 } from '@/lib/session';
 import { consolidateBodySchema } from '@/lib/validation';
-
-const USER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function POST(req: Request) {
   const limited = checkIpRateLimit(req);
