@@ -1,8 +1,11 @@
 {
-  "crons": [
-    {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "health-keepalive": {
+      "schedule": "0 4 * * *",
       "path": "/api/health",
-      "schedule": "0 4 * * *"
+      "requestMethod": "GET",
+      "timezone": "Europe/Madrid"
     }
-  ]
+  }
 }
