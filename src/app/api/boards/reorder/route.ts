@@ -19,8 +19,8 @@ export async function POST(req: Request) {
   try {
     const raw = await readJsonBody(req);
     const body = reorderBoardsBodySchema.parse(raw);
-    const handle = getDatabase();
-    const boards = reorderBoards(handle, auth.userId, body.orderedIds);
+    const handle = await getDatabase();
+    const boards = await reorderBoards(handle, auth.userId, body.orderedIds);
     return NextResponse.json({ boards });
   } catch (err) {
     return handleApiError(err);

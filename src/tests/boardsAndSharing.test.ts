@@ -39,9 +39,9 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
   let initialBoardId: string;
 
   beforeEach(async () => {
-    handle = createDatabaseHandle(':memory:');
+    handle = await createDatabaseHandle(':memory:');
     const r1 = await reserveUsername(handle, { word: 'zorro', bcryptCost: 4 });
-    const c1 = consolidateReservation(handle, {
+    const c1 = await consolidateReservation(handle, {
       reservationId: r1.reservationId,
       board: {
         title: 'Tablero Inicial',
@@ -56,7 +56,7 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
     initialBoardId = c1.boardId;
 
     const r2 = await reserveUsername(handle, { word: 'buho', bcryptCost: 4 });
-    const c2 = consolidateReservation(handle, {
+    const c2 = await consolidateReservation(handle, {
       reservationId: r2.reservationId,
       board: {
         title: 'Tablero Otro Usuario',
@@ -71,7 +71,7 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
   });
 
   afterEach(() => {
-    handle.sqlite.close();
+    handle.client.close();
   });
 
   it('valida URLs permitiendo solo http:// y https:// (bloquea javascript: y data:)', () => {
@@ -101,8 +101,8 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
     }
   });
 
-  it('crea, renombra, reordena, duplica y borra tableros aislando propietarios', () => {
-    const b2 = createBoard(handle, user1Id, {
+  it('crea, renombra, reordena, duplica y borra tableros aislando propietarios', async () => {
+    const b2 = await createBoard(handle, user1Id, {
       title: 'Ciencias',
       theme: 'meadow',
       cols: 6,
@@ -111,17 +111,22 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
     expect(b2.position).toBe(1);
 
     // Otro usuario no puede editar ni borrar un tablero ajeno
-    expect(() =>
+    await expect(
       updateBoard(handle, user2Id, b2.id, { title: 'Hack' }),
-    ).toThrow(BoardServiceError);
-    expect(() => deleteBoard(handle, user2Id, b2.id)).toThrow(BoardServiceError);
+    ).rejects.toThrow(BoardServiceError);
+    await expect(deleteBoard(handle, user2Id, b2.id)).rejects.toThrow(
+      BoardServiceError,
+    );
 
     // Reordenar
-    const reordered = reorderBoards(handle, user1Id, [b2.id, initialBoardId]);
+    const reordered = await reorderBoards(handle, user1Id, [
+      b2.id,
+      initialBoardId,
+    ]);
     expect(reordered.map((b) => b.id)).toEqual([b2.id, initialBoardId]);
 
     // Añadir tile y duplicar
-    addTile(handle, user1Id, b2.id, {
+    await addTile(handle, user1Id, b2.id, {
       title: 'Khan',
       url: 'https://es.khanacademy.org',
       iconType: 'favicon',
@@ -131,18 +136,18 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
       colIndex: 1,
     });
 
-    const dup = duplicateBoard(handle, user1Id, b2.id);
+    const dup = await duplicateBoard(handle, user1Id, b2.id);
     expect(dup.id).not.toBe(b2.id);
     expect(dup.shareSlug).not.toBe(b2.shareSlug);
     expect(dup.isPublic).toBe(false);
     expect(dup.tiles).toHaveLength(1);
 
-    deleteBoard(handle, user1Id, dup.id);
-    expect(listUserBoards(handle, user1Id)).toHaveLength(2);
+    await deleteBoard(handle, user1Id, dup.id);
+    expect(await listUserBoards(handle, user1Id)).toHaveLength(2);
   });
 
-  it('mueve tiles a celdas vacías e intercambia dos tiles atómicamente (drag & drop)', () => {
-    const t1 = addTile(handle, user1Id, initialBoardId, {
+  it('mueve tiles a celdas vacías e intercambia dos tiles atómicamente (drag & drop)', async () => {
+    const t1 = await addTile(handle, user1Id, initialBoardId, {
       title: 'A',
       url: 'https://a.example.com',
       iconType: 'letter',
@@ -151,7 +156,7 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
       rowIndex: 0,
       colIndex: 0,
     });
-    const t2 = addTile(handle, user1Id, initialBoardId, {
+    const t2 = await addTile(handle, user1Id, initialBoardId, {
       title: 'B',
       url: 'https://b.example.com',
       iconType: 'letter',
@@ -162,7 +167,7 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
     });
 
     // No permite añadir en celda ocupada
-    expect(() =>
+    await expect(
       addTile(handle, user1Id, initialBoardId, {
         title: 'Dup',
         url: 'https://dup.example.com',
@@ -172,10 +177,10 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
         rowIndex: 0,
         colIndex: 0,
       }),
-    ).toThrow(BoardServiceError);
+    ).rejects.toThrow(BoardServiceError);
 
     // Mover t1 a celda vacía (2, 3)
-    let board = moveOrSwapTile(handle, user1Id, initialBoardId, {
+    let board = await moveOrSwapTile(handle, user1Id, initialBoardId, {
       tileId: t1.id,
       targetRow: 2,
       targetCol: 3,
@@ -186,7 +191,7 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
     });
 
     // Intercambiar t2 (0,1) con t1 (2,3)
-    board = moveOrSwapTile(handle, user1Id, initialBoardId, {
+    board = await moveOrSwapTile(handle, user1Id, initialBoardId, {
       tileId: t2.id,
       targetRow: 2,
       targetCol: 3,
@@ -201,36 +206,38 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
     });
 
     // Editar título
-    const updated = updateTile(handle, user1Id, initialBoardId, t1.id, {
+    const updated = await updateTile(handle, user1Id, initialBoardId, t1.id, {
       title: 'A editado',
     });
     expect(updated.title).toBe('A editado');
   });
 
-  it('comparte en solo lectura solo cuando isPublic=true e invalida el slug al regenerar', () => {
-    const privateBoard = updateBoardShare(handle, user1Id, initialBoardId, {
+  it('comparte en solo lectura solo cuando isPublic=true e invalida el slug al regenerar', async () => {
+    const privateBoard = await updateBoardShare(handle, user1Id, initialBoardId, {
       isPublic: false,
     });
-    expect(getPublicBoardBySlug(handle, privateBoard.shareSlug)).toBeNull();
+    expect(await getPublicBoardBySlug(handle, privateBoard.shareSlug)).toBeNull();
 
-    const shared = updateBoardShare(handle, user1Id, initialBoardId, {
+    const shared = await updateBoardShare(handle, user1Id, initialBoardId, {
       isPublic: true,
     });
-    const publicView = getPublicBoardBySlug(handle, shared.shareSlug);
+    const publicView = await getPublicBoardBySlug(handle, shared.shareSlug);
     expect(publicView).not.toBeNull();
     expect(publicView?.title).toBe('Tablero Inicial');
     expect(publicView?.ownerUsername).toBe('zorro1');
 
-    const regenerated = updateBoardShare(handle, user1Id, initialBoardId, {
+    const regenerated = await updateBoardShare(handle, user1Id, initialBoardId, {
       regenerateSlug: true,
     });
     expect(regenerated.shareSlug).not.toBe(shared.shareSlug);
-    expect(getPublicBoardBySlug(handle, shared.shareSlug)).toBeNull();
-    expect(getPublicBoardBySlug(handle, regenerated.shareSlug)).not.toBeNull();
+    expect(await getPublicBoardBySlug(handle, shared.shareSlug)).toBeNull();
+    expect(
+      await getPublicBoardBySlug(handle, regenerated.shareSlug),
+    ).not.toBeNull();
   });
 
-  it('impide encoger la cuadrícula por debajo de los tiles ocupados', () => {
-    addTile(handle, user1Id, initialBoardId, {
+  it('impide encoger la cuadrícula por debajo de los tiles ocupados', async () => {
+    await addTile(handle, user1Id, initialBoardId, {
       title: 'Esquina',
       url: 'https://es.wikipedia.org',
       iconType: 'favicon',
@@ -240,18 +247,18 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
       colIndex: 4, // requiere al menos 5 columnas
     });
 
-    const board = listUserBoards(handle, user1Id)[0]!;
+    const board = (await listUserBoards(handle, user1Id))[0]!;
     expect(getMinimumGridSize(board.tiles)).toEqual({ minCols: 5, minRows: 4 });
 
-    expect(() =>
+    await expect(
       updateBoard(handle, user1Id, initialBoardId, { cols: 4 }),
-    ).toThrow(BoardServiceError);
-    expect(() =>
+    ).rejects.toThrow(BoardServiceError);
+    await expect(
       updateBoard(handle, user1Id, initialBoardId, { rows: 3 }),
-    ).toThrow(BoardServiceError);
+    ).rejects.toThrow(BoardServiceError);
 
     try {
-      updateBoard(handle, user1Id, initialBoardId, { cols: 4, rows: 3 });
+      await updateBoard(handle, user1Id, initialBoardId, { cols: 4, rows: 3 });
       expect.unreachable('Debió lanzar GRID_TOO_SMALL');
     } catch (err) {
       expect(err).toBeInstanceOf(BoardServiceError);
@@ -260,7 +267,7 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
     }
 
     // Permitir encoger exactamente hasta el límite ocupado (5x4)
-    const resized = updateBoard(handle, user1Id, initialBoardId, {
+    const resized = await updateBoard(handle, user1Id, initialBoardId, {
       cols: 5,
       rows: 4,
     });
@@ -313,15 +320,15 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
     expect(payload.isPublic).toBe(true);
   });
 
-  it('conserva el borrador local como primer tablero al iniciar sesión y añade después los de la BD', () => {
-    const existing2 = createBoard(handle, user1Id, {
+  it('conserva el borrador local como primer tablero al iniciar sesión y añade después los de la BD', async () => {
+    const existing2 = await createBoard(handle, user1Id, {
       title: 'Segundo Existente',
       theme: 'meadow',
       cols: 6,
       rows: 4,
     });
 
-    const imported = importDraftBoardAsFirst(handle, user1Id, {
+    const imported = await importDraftBoardAsFirst(handle, user1Id, {
       title: 'Borrador en curso',
       theme: 'sunset',
       cols: 5,
@@ -363,7 +370,7 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
       ],
     });
 
-    const boards = listUserBoards(handle, user1Id);
+    const boards = await listUserBoards(handle, user1Id);
     expect(boards.map((b) => b.id)).toEqual([
       imported.id,
       initialBoardId,
@@ -375,7 +382,7 @@ describe('Tableros, tiles, drag & drop y compartir', () => {
     expect(boards[0]?.isPublic).toBe(false);
 
     // No altera los tableros de otro usuario
-    const user2Boards = listUserBoards(handle, user2Id);
+    const user2Boards = await listUserBoards(handle, user2Id);
     expect(user2Boards).toHaveLength(1);
     expect(user2Boards[0]?.position).toBe(0);
   });

@@ -22,8 +22,8 @@ export async function POST(req: Request, ctx: RouteContext) {
     const { boardId } = await ctx.params;
     const raw = await readJsonBody(req);
     const body = shareBoardBodySchema.parse(raw);
-    const handle = getDatabase();
-    const board = updateBoardShare(handle, auth.userId, boardId, body);
+    const handle = await getDatabase();
+    const board = await updateBoardShare(handle, auth.userId, boardId, body);
     return NextResponse.json({
       board,
       sharePath: `/s/${board.shareSlug}`,

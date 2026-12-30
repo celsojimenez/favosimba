@@ -22,8 +22,8 @@ export async function POST(req: Request, ctx: RouteContext) {
     const { boardId } = await ctx.params;
     const raw = await readJsonBody(req);
     const body = addTileBodySchema.parse(raw);
-    const handle = getDatabase();
-    const tile = addTile(handle, auth.userId, boardId, body);
+    const handle = await getDatabase();
+    const tile = await addTile(handle, auth.userId, boardId, body);
     return NextResponse.json({ tile }, { status: 201 });
   } catch (err) {
     return handleApiError(err);

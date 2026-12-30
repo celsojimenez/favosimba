@@ -20,8 +20,8 @@ export async function GET(req: Request, ctx: RouteContext) {
 
   try {
     const { boardId } = await ctx.params;
-    const handle = getDatabase();
-    const board = getUserBoard(handle, auth.userId, boardId);
+    const handle = await getDatabase();
+    const board = await getUserBoard(handle, auth.userId, boardId);
     return NextResponse.json({ board });
   } catch (err) {
     return handleApiError(err);
@@ -39,8 +39,8 @@ export async function PATCH(req: Request, ctx: RouteContext) {
     const { boardId } = await ctx.params;
     const raw = await readJsonBody(req);
     const body = updateBoardBodySchema.parse(raw);
-    const handle = getDatabase();
-    const board = updateBoard(handle, auth.userId, boardId, body);
+    const handle = await getDatabase();
+    const board = await updateBoard(handle, auth.userId, boardId, body);
     return NextResponse.json({ board });
   } catch (err) {
     return handleApiError(err);
@@ -56,8 +56,8 @@ export async function DELETE(req: Request, ctx: RouteContext) {
 
   try {
     const { boardId } = await ctx.params;
-    const handle = getDatabase();
-    deleteBoard(handle, auth.userId, boardId);
+    const handle = await getDatabase();
+    await deleteBoard(handle, auth.userId, boardId);
     return NextResponse.json({ ok: true });
   } catch (err) {
     return handleApiError(err);

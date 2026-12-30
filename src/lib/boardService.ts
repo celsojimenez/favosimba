@@ -1,5 +1,12 @@
 import crypto from 'node:crypto';
-import { runImmediateTransaction, type DatabaseHandle } from '@/db';
+import {
+  execSql,
+  queryAll,
+  queryOne,
+  runImmediateTransaction,
+  type DatabaseHandle,
+  type SqlExecutor,
+} from '@/db';
 import type { BoardDraftInput } from './authService';
 import type { BoardItem, TileItem } from './boardShared';
 
@@ -58,9 +65,9 @@ function mapTile(row: RawTileRow): TileItem {
     iconType: row.icon_type,
     iconValue: row.icon_value,
     color: row.color,
-    rowIndex: row.row_index,
-    colIndex: row.col_index,
-    position: row.position,
+    rowIndex: Number(row.row_index),
+    colIndex: Number(row.col_index),
+    position: Number(row.position),
   };
 }
 
@@ -69,13 +76,13 @@ function mapBoard(row: RawBoardRow, tiles: RawTileRow[]): BoardItem {
     id: row.id,
     title: row.title,
     shareSlug: row.share_slug,
-    isPublic: row.is_public === 1,
+    isPublic: Number(row.is_public) === 1,
     theme: row.theme,
-    cols: row.cols,
-    rows: row.rows,
-    position: row.position,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    cols: Number(row.cols),
+    rows: Number(row.rows),
+    position: Number(row.position),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
     tiles: tiles.map(mapTile),
   };
 }
@@ -84,14 +91,16 @@ function generateShareSlug(): string {
   return crypto.randomBytes(12).toString('base64url');
 }
 
-function getOwnedBoardRow(
-  handle: DatabaseHandle,
+async function getOwnedBoardRow(
+  executor: SqlExecutor,
   userId: string,
   boardId: string,
-): RawBoardRow {
-  const row = handle.sqlite
-    .prepare('SELECT * FROM boards WHERE id = ? AND user_id = ?')
-    .get(boardId, userId) as RawBoardRow | undefined;
+): Promise<RawBoardRow> {
+  const row = await queryOne<RawBoardRow>(
+    executor,
+    'SELECT * FROM boards WHERE id = ? AND user_id = ?',
+    [boardId, userId],
+  );
 
   if (!row) {
     throw new BoardServiceError(
@@ -103,56 +112,74 @@ function getOwnedBoardRow(
   return row;
 }
 
-function getBoardTilesRows(
-  handle: DatabaseHandle,
+async function getBoardTilesRows(
+  executor: SqlExecutor,
   boardId: string,
-): RawTileRow[] {
-  return handle.sqlite
-    .prepare(
-      `SELECT * FROM tiles
-       WHERE board_id = ?
-       ORDER BY row_index ASC, col_index ASC, position ASC`,
-    )
-    .all(boardId) as RawTileRow[];
-}
-
-export function listUserBoards(
-  handle: DatabaseHandle,
-  userId: string,
-): BoardItem[] {
-  const boardRows = handle.sqlite
-    .prepare(
-      `SELECT * FROM boards
-       WHERE user_id = ?
-       ORDER BY position ASC, created_at ASC`,
-    )
-    .all(userId) as RawBoardRow[];
-
-  if (boardRows.length === 0) return [];
-
-  const getTiles = handle.sqlite.prepare(
+): Promise<RawTileRow[]> {
+  return queryAll<RawTileRow>(
+    executor,
     `SELECT * FROM tiles
      WHERE board_id = ?
      ORDER BY row_index ASC, col_index ASC, position ASC`,
+    [boardId],
   );
-
-  return boardRows.map((row) => {
-    const tiles = getTiles.all(row.id) as RawTileRow[];
-    return mapBoard(row, tiles);
-  });
 }
 
-export function getUserBoard(
+async function listUserBoardsWithExecutor(
+  executor: SqlExecutor,
+  userId: string,
+): Promise<BoardItem[]> {
+  const boardRows = await queryAll<RawBoardRow>(
+    executor,
+    `SELECT * FROM boards
+     WHERE user_id = ?
+     ORDER BY position ASC, created_at ASC`,
+    [userId],
+  );
+
+  if (boardRows.length === 0) return [];
+
+  // Cargamos todos los tiles del usuario en una sola consulta para minimizar viajes HTTP a Turso
+  const allTiles = await queryAll<RawTileRow>(
+    executor,
+    `SELECT t.* FROM tiles t
+     JOIN boards b ON b.id = t.board_id
+     WHERE b.user_id = ?
+     ORDER BY t.row_index ASC, t.col_index ASC, t.position ASC`,
+    [userId],
+  );
+
+  const tilesByBoard = new Map<string, RawTileRow[]>();
+  for (const tile of allTiles) {
+    const bucket = tilesByBoard.get(tile.board_id);
+    if (bucket) {
+      bucket.push(tile);
+    } else {
+      tilesByBoard.set(tile.board_id, [tile]);
+    }
+  }
+
+  return boardRows.map((row) => mapBoard(row, tilesByBoard.get(row.id) ?? []));
+}
+
+export async function listUserBoards(
+  handle: DatabaseHandle,
+  userId: string,
+): Promise<BoardItem[]> {
+  return listUserBoardsWithExecutor(handle.client, userId);
+}
+
+export async function getUserBoard(
   handle: DatabaseHandle,
   userId: string,
   boardId: string,
-): BoardItem {
-  const row = getOwnedBoardRow(handle, userId, boardId);
-  const tiles = getBoardTilesRows(handle, row.id);
+): Promise<BoardItem> {
+  const row = await getOwnedBoardRow(handle.client, userId, boardId);
+  const tiles = await getBoardTilesRows(handle.client, row.id);
   return mapBoard(row, tiles);
 }
 
-export function createBoard(
+export async function createBoard(
   handle: DatabaseHandle,
   userId: string,
   input: {
@@ -162,33 +189,33 @@ export function createBoard(
     rows?: number;
     isPublic?: boolean;
   },
-): BoardItem {
+): Promise<BoardItem> {
   const now = Date.now();
   const id = crypto.randomUUID();
   const shareSlug = generateShareSlug();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    const maxPos = handle.sqlite
-      .prepare(
-        'SELECT COALESCE(MAX(position), -1) AS max_pos FROM boards WHERE user_id = ?',
-      )
-      .get(userId) as { max_pos: number };
+  return runImmediateTransaction(handle.client, async (tx) => {
+    const maxPos = await queryOne<{ max_pos: number }>(
+      tx,
+      'SELECT COALESCE(MAX(position), -1) AS max_pos FROM boards WHERE user_id = ?',
+      [userId],
+    );
 
-    const position = maxPos.max_pos + 1;
+    const position = Number(maxPos?.max_pos ?? -1) + 1;
     const theme = input.theme ?? 'ocean';
     const cols = input.cols ?? 7;
     const rows = input.rows ?? 5;
     const isPublic = input.isPublic ? 1 : 0;
 
-    handle.sqlite
-      .prepare(
-        `INSERT INTO boards
-         (id, user_id, title, share_slug, is_public, theme, cols, rows, position, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(id, userId, input.title, shareSlug, isPublic, theme, cols, rows, position, now, now);
+    await execSql(
+      tx,
+      `INSERT INTO boards
+       (id, user_id, title, share_slug, is_public, theme, cols, rows, position, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, userId, input.title, shareSlug, isPublic, theme, cols, rows, position, now, now],
+    );
 
-    const created = getOwnedBoardRow(handle, userId, id);
+    const created = await getOwnedBoardRow(tx, userId, id);
     return mapBoard(created, []);
   });
 }
@@ -197,27 +224,28 @@ export function createBoard(
  * Guarda un borrador local en la cuenta del usuario como primer tablero (position = 0),
  * desplazando en +1 la posición de los tableros que ya tuviera guardados.
  */
-export function importDraftBoardAsFirst(
+export async function importDraftBoardAsFirst(
   handle: DatabaseHandle,
   userId: string,
   draft: BoardDraftInput,
-): BoardItem {
+): Promise<BoardItem> {
   const now = Date.now();
   const boardId = crypto.randomUUID();
   const shareSlug = generateShareSlug();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    handle.sqlite
-      .prepare('UPDATE boards SET position = position + 1 WHERE user_id = ?')
-      .run(userId);
+  return runImmediateTransaction(handle.client, async (tx) => {
+    await execSql(
+      tx,
+      'UPDATE boards SET position = position + 1 WHERE user_id = ?',
+      [userId],
+    );
 
-    handle.sqlite
-      .prepare(
-        `INSERT INTO boards
-         (id, user_id, title, share_slug, is_public, theme, cols, rows, position, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-      )
-      .run(
+    await execSql(
+      tx,
+      `INSERT INTO boards
+       (id, user_id, title, share_slug, is_public, theme, cols, rows, position, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      [
         boardId,
         userId,
         draft.title,
@@ -228,12 +256,7 @@ export function importDraftBoardAsFirst(
         draft.rows,
         now,
         now,
-      );
-
-    const insertTile = handle.sqlite.prepare(
-      `INSERT INTO tiles
-       (id, board_id, title, url, icon_type, icon_value, color, row_index, col_index, position)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ],
     );
 
     const occupied = new Set<string>();
@@ -250,25 +273,33 @@ export function importDraftBoardAsFirst(
       if (occupied.has(key)) continue;
       occupied.add(key);
 
-      insertTile.run(
-        crypto.randomUUID(),
-        boardId,
-        tile.title,
-        tile.url,
-        tile.iconType,
-        tile.iconValue,
-        tile.color,
-        tile.rowIndex,
-        tile.colIndex,
-        tile.rowIndex * draft.cols + tile.colIndex,
+      await execSql(
+        tx,
+        `INSERT INTO tiles
+         (id, board_id, title, url, icon_type, icon_value, color, row_index, col_index, position)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          boardId,
+          tile.title,
+          tile.url,
+          tile.iconType,
+          tile.iconValue,
+          tile.color,
+          tile.rowIndex,
+          tile.colIndex,
+          tile.rowIndex * draft.cols + tile.colIndex,
+        ],
       );
     }
 
-    return getUserBoard(handle, userId, boardId);
+    const created = await getOwnedBoardRow(tx, userId, boardId);
+    const tiles = await getBoardTilesRows(tx, boardId);
+    return mapBoard(created, tiles);
   });
 }
 
-export function updateBoard(
+export async function updateBoard(
   handle: DatabaseHandle,
   userId: string,
   boardId: string,
@@ -279,35 +310,37 @@ export function updateBoard(
     rows?: number;
     isPublic?: boolean;
   },
-): BoardItem {
+): Promise<BoardItem> {
   const now = Date.now();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    const current = getOwnedBoardRow(handle, userId, boardId);
+  return runImmediateTransaction(handle.client, async (tx) => {
+    const current = await getOwnedBoardRow(tx, userId, boardId);
+    const currentCols = Number(current.cols);
+    const currentRows = Number(current.rows);
 
     const nextTitle = patch.title ?? current.title;
     const nextTheme = patch.theme ?? current.theme;
-    const nextCols = patch.cols ?? current.cols;
-    const nextRows = patch.rows ?? current.rows;
+    const nextCols = patch.cols ?? currentCols;
+    const nextRows = patch.rows ?? currentRows;
     const nextIsPublic =
       typeof patch.isPublic === 'boolean'
         ? patch.isPublic
           ? 1
           : 0
-        : current.is_public;
+        : Number(current.is_public);
 
-    if (nextCols < current.cols || nextRows < current.rows) {
-      const bounds = handle.sqlite
-        .prepare(
-          `SELECT COALESCE(MAX(col_index), -1) AS max_col,
-                  COALESCE(MAX(row_index), -1) AS max_row
-           FROM tiles
-           WHERE board_id = ?`,
-        )
-        .get(boardId) as { max_col: number; max_row: number };
+    if (nextCols < currentCols || nextRows < currentRows) {
+      const bounds = await queryOne<{ max_col: number; max_row: number }>(
+        tx,
+        `SELECT COALESCE(MAX(col_index), -1) AS max_col,
+                COALESCE(MAX(row_index), -1) AS max_row
+         FROM tiles
+         WHERE board_id = ?`,
+        [boardId],
+      );
 
-      const minCols = Math.max(1, bounds.max_col + 1);
-      const minRows = Math.max(1, bounds.max_row + 1);
+      const minCols = Math.max(1, Number(bounds?.max_col ?? -1) + 1);
+      const minRows = Math.max(1, Number(bounds?.max_row ?? -1) + 1);
       if (nextCols < minCols || nextRows < minRows) {
         throw new BoardServiceError(
           'GRID_TOO_SMALL',
@@ -317,30 +350,32 @@ export function updateBoard(
       }
     }
 
-    handle.sqlite
-      .prepare(
-        `UPDATE boards
-         SET title = ?, theme = ?, cols = ?, rows = ?, is_public = ?, updated_at = ?
-         WHERE id = ? AND user_id = ?`,
-      )
-      .run(nextTitle, nextTheme, nextCols, nextRows, nextIsPublic, now, boardId, userId);
+    await execSql(
+      tx,
+      `UPDATE boards
+       SET title = ?, theme = ?, cols = ?, rows = ?, is_public = ?, updated_at = ?
+       WHERE id = ? AND user_id = ?`,
+      [nextTitle, nextTheme, nextCols, nextRows, nextIsPublic, now, boardId, userId],
+    );
 
-    const updated = getOwnedBoardRow(handle, userId, boardId);
-    const tiles = getBoardTilesRows(handle, boardId);
+    const updated = await getOwnedBoardRow(tx, userId, boardId);
+    const tiles = await getBoardTilesRows(tx, boardId);
     return mapBoard(updated, tiles);
   });
 }
 
-export function deleteBoard(
+export async function deleteBoard(
   handle: DatabaseHandle,
   userId: string,
   boardId: string,
-): void {
-  const result = handle.sqlite
-    .prepare('DELETE FROM boards WHERE id = ? AND user_id = ?')
-    .run(boardId, userId);
+): Promise<void> {
+  const result = await execSql(
+    handle.client,
+    'DELETE FROM boards WHERE id = ? AND user_id = ?',
+    [boardId, userId],
+  );
 
-  if (result.changes === 0) {
+  if (result.rowsAffected === 0) {
     throw new BoardServiceError(
       'BOARD_NOT_FOUND',
       'No se encontró el tablero.',
@@ -349,108 +384,116 @@ export function deleteBoard(
   }
 }
 
-export function reorderBoards(
+export async function reorderBoards(
   handle: DatabaseHandle,
   userId: string,
   orderedIds: string[],
-): BoardItem[] {
+): Promise<BoardItem[]> {
   const now = Date.now();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    const owned = handle.sqlite
-      .prepare('SELECT id FROM boards WHERE user_id = ? ORDER BY position ASC')
-      .all(userId) as Array<{ id: string }>;
-    const ownedSet = new Set(owned.map((b) => b.id));
-
-    const updatePos = handle.sqlite.prepare(
-      'UPDATE boards SET position = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+  return runImmediateTransaction(handle.client, async (tx) => {
+    const owned = await queryAll<{ id: string }>(
+      tx,
+      'SELECT id FROM boards WHERE user_id = ? ORDER BY position ASC',
+      [userId],
     );
+    const ownedSet = new Set(owned.map((b) => b.id));
 
     let pos = 0;
     const applied = new Set<string>();
     for (const id of orderedIds) {
       if (ownedSet.has(id) && !applied.has(id)) {
-        updatePos.run(pos, now, id, userId);
+        await execSql(
+          tx,
+          'UPDATE boards SET position = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+          [pos, now, id, userId],
+        );
         applied.add(id);
         pos += 1;
       }
     }
     for (const row of owned) {
       if (!applied.has(row.id)) {
-        updatePos.run(pos, now, row.id, userId);
+        await execSql(
+          tx,
+          'UPDATE boards SET position = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+          [pos, now, row.id, userId],
+        );
         pos += 1;
       }
     }
 
-    return listUserBoards(handle, userId);
+    return listUserBoardsWithExecutor(tx, userId);
   });
 }
 
-export function duplicateBoard(
+export async function duplicateBoard(
   handle: DatabaseHandle,
   userId: string,
   boardId: string,
-): BoardItem {
+): Promise<BoardItem> {
   const now = Date.now();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    const source = getOwnedBoardRow(handle, userId, boardId);
-    const sourceTiles = getBoardTilesRows(handle, boardId);
-    const maxPos = handle.sqlite
-      .prepare(
-        'SELECT COALESCE(MAX(position), -1) AS max_pos FROM boards WHERE user_id = ?',
-      )
-      .get(userId) as { max_pos: number };
+  return runImmediateTransaction(handle.client, async (tx) => {
+    const source = await getOwnedBoardRow(tx, userId, boardId);
+    const sourceTiles = await getBoardTilesRows(tx, boardId);
+    const maxPos = await queryOne<{ max_pos: number }>(
+      tx,
+      'SELECT COALESCE(MAX(position), -1) AS max_pos FROM boards WHERE user_id = ?',
+      [userId],
+    );
 
     const newBoardId = crypto.randomUUID();
     const newTitle = `${source.title} (copia)`.slice(0, 80);
     const newSlug = generateShareSlug();
 
-    handle.sqlite
-      .prepare(
-        `INSERT INTO boards
-         (id, user_id, title, share_slug, is_public, theme, cols, rows, position, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+    await execSql(
+      tx,
+      `INSERT INTO boards
+       (id, user_id, title, share_slug, is_public, theme, cols, rows, position, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+      [
         newBoardId,
         userId,
         newTitle,
         newSlug,
         source.theme,
-        source.cols,
-        source.rows,
-        maxPos.max_pos + 1,
+        Number(source.cols),
+        Number(source.rows),
+        Number(maxPos?.max_pos ?? -1) + 1,
         now,
         now,
-      );
-
-    const insertTile = handle.sqlite.prepare(
-      `INSERT INTO tiles
-       (id, board_id, title, url, icon_type, icon_value, color, row_index, col_index, position)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ],
     );
 
     for (const tile of sourceTiles) {
-      insertTile.run(
-        crypto.randomUUID(),
-        newBoardId,
-        tile.title,
-        tile.url,
-        tile.icon_type,
-        tile.icon_value,
-        tile.color,
-        tile.row_index,
-        tile.col_index,
-        tile.position,
+      await execSql(
+        tx,
+        `INSERT INTO tiles
+         (id, board_id, title, url, icon_type, icon_value, color, row_index, col_index, position)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          newBoardId,
+          tile.title,
+          tile.url,
+          tile.icon_type,
+          tile.icon_value,
+          tile.color,
+          Number(tile.row_index),
+          Number(tile.col_index),
+          Number(tile.position),
+        ],
       );
     }
 
-    return getUserBoard(handle, userId, newBoardId);
+    const created = await getOwnedBoardRow(tx, userId, newBoardId);
+    const tiles = await getBoardTilesRows(tx, newBoardId);
+    return mapBoard(created, tiles);
   });
 }
 
-export function updateBoardShare(
+export async function updateBoardShare(
   handle: DatabaseHandle,
   userId: string,
   boardId: string,
@@ -458,34 +501,36 @@ export function updateBoardShare(
     isPublic?: boolean;
     regenerateSlug?: boolean;
   },
-): BoardItem {
+): Promise<BoardItem> {
   const now = Date.now();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    const current = getOwnedBoardRow(handle, userId, boardId);
+  return runImmediateTransaction(handle.client, async (tx) => {
+    const current = await getOwnedBoardRow(tx, userId, boardId);
     const nextIsPublic =
       typeof input.isPublic === 'boolean'
         ? input.isPublic
           ? 1
           : 0
-        : current.is_public;
+        : Number(current.is_public);
     const nextSlug = input.regenerateSlug
       ? generateShareSlug()
       : current.share_slug;
 
-    handle.sqlite
-      .prepare(
-        `UPDATE boards
-         SET is_public = ?, share_slug = ?, updated_at = ?
-         WHERE id = ? AND user_id = ?`,
-      )
-      .run(nextIsPublic, nextSlug, now, boardId, userId);
+    await execSql(
+      tx,
+      `UPDATE boards
+       SET is_public = ?, share_slug = ?, updated_at = ?
+       WHERE id = ? AND user_id = ?`,
+      [nextIsPublic, nextSlug, now, boardId, userId],
+    );
 
-    return getUserBoard(handle, userId, boardId);
+    const updated = await getOwnedBoardRow(tx, userId, boardId);
+    const tiles = await getBoardTilesRows(tx, boardId);
+    return mapBoard(updated, tiles);
   });
 }
 
-export function addTile(
+export async function addTile(
   handle: DatabaseHandle,
   userId: string,
   boardId: string,
@@ -498,17 +543,19 @@ export function addTile(
     rowIndex: number;
     colIndex: number;
   },
-): TileItem {
+): Promise<TileItem> {
   const now = Date.now();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    const board = getOwnedBoardRow(handle, userId, boardId);
+  return runImmediateTransaction(handle.client, async (tx) => {
+    const board = await getOwnedBoardRow(tx, userId, boardId);
+    const boardCols = Number(board.cols);
+    const boardRows = Number(board.rows);
 
     if (
       input.rowIndex < 0 ||
-      input.rowIndex >= board.rows ||
+      input.rowIndex >= boardRows ||
       input.colIndex < 0 ||
-      input.colIndex >= board.cols
+      input.colIndex >= boardCols
     ) {
       throw new BoardServiceError(
         'CELL_OUT_OF_BOUNDS',
@@ -517,11 +564,11 @@ export function addTile(
       );
     }
 
-    const occupied = handle.sqlite
-      .prepare(
-        'SELECT id FROM tiles WHERE board_id = ? AND row_index = ? AND col_index = ?',
-      )
-      .get(boardId, input.rowIndex, input.colIndex) as { id: string } | undefined;
+    const occupied = await queryOne<{ id: string }>(
+      tx,
+      'SELECT id FROM tiles WHERE board_id = ? AND row_index = ? AND col_index = ?',
+      [boardId, input.rowIndex, input.colIndex],
+    );
 
     if (occupied) {
       throw new BoardServiceError(
@@ -532,15 +579,14 @@ export function addTile(
     }
 
     const id = crypto.randomUUID();
-    const position = input.rowIndex * board.cols + input.colIndex;
+    const position = input.rowIndex * boardCols + input.colIndex;
 
-    handle.sqlite
-      .prepare(
-        `INSERT INTO tiles
-         (id, board_id, title, url, icon_type, icon_value, color, row_index, col_index, position)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+    await execSql(
+      tx,
+      `INSERT INTO tiles
+       (id, board_id, title, url, icon_type, icon_value, color, row_index, col_index, position)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         id,
         boardId,
         input.title,
@@ -551,20 +597,24 @@ export function addTile(
         input.rowIndex,
         input.colIndex,
         position,
-      );
+      ],
+    );
 
-    handle.sqlite
-      .prepare('UPDATE boards SET updated_at = ? WHERE id = ?')
-      .run(now, boardId);
+    await execSql(tx, 'UPDATE boards SET updated_at = ? WHERE id = ?', [
+      now,
+      boardId,
+    ]);
 
-    const row = handle.sqlite
-      .prepare('SELECT * FROM tiles WHERE id = ?')
-      .get(id) as RawTileRow;
-    return mapTile(row);
+    const row = await queryOne<RawTileRow>(
+      tx,
+      'SELECT * FROM tiles WHERE id = ?',
+      [id],
+    );
+    return mapTile(row!);
   });
 }
 
-export function updateTile(
+export async function updateTile(
   handle: DatabaseHandle,
   userId: string,
   boardId: string,
@@ -576,15 +626,17 @@ export function updateTile(
     iconValue?: string;
     color?: string;
   },
-): TileItem {
+): Promise<TileItem> {
   const now = Date.now();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    getOwnedBoardRow(handle, userId, boardId);
+  return runImmediateTransaction(handle.client, async (tx) => {
+    await getOwnedBoardRow(tx, userId, boardId);
 
-    const current = handle.sqlite
-      .prepare('SELECT * FROM tiles WHERE id = ? AND board_id = ?')
-      .get(tileId, boardId) as RawTileRow | undefined;
+    const current = await queryOne<RawTileRow>(
+      tx,
+      'SELECT * FROM tiles WHERE id = ? AND board_id = ?',
+      [tileId, boardId],
+    );
 
     if (!current) {
       throw new BoardServiceError(
@@ -594,13 +646,12 @@ export function updateTile(
       );
     }
 
-    handle.sqlite
-      .prepare(
-        `UPDATE tiles
-         SET title = ?, url = ?, icon_type = ?, icon_value = ?, color = ?
-         WHERE id = ? AND board_id = ?`,
-      )
-      .run(
+    await execSql(
+      tx,
+      `UPDATE tiles
+       SET title = ?, url = ?, icon_type = ?, icon_value = ?, color = ?
+       WHERE id = ? AND board_id = ?`,
+      [
         patch.title ?? current.title,
         patch.url ?? current.url,
         patch.iconType ?? current.icon_type,
@@ -608,34 +659,40 @@ export function updateTile(
         patch.color ?? current.color,
         tileId,
         boardId,
-      );
+      ],
+    );
 
-    handle.sqlite
-      .prepare('UPDATE boards SET updated_at = ? WHERE id = ?')
-      .run(now, boardId);
+    await execSql(tx, 'UPDATE boards SET updated_at = ? WHERE id = ?', [
+      now,
+      boardId,
+    ]);
 
-    const updated = handle.sqlite
-      .prepare('SELECT * FROM tiles WHERE id = ?')
-      .get(tileId) as RawTileRow;
-    return mapTile(updated);
+    const updated = await queryOne<RawTileRow>(
+      tx,
+      'SELECT * FROM tiles WHERE id = ?',
+      [tileId],
+    );
+    return mapTile(updated!);
   });
 }
 
-export function deleteTile(
+export async function deleteTile(
   handle: DatabaseHandle,
   userId: string,
   boardId: string,
   tileId: string,
-): void {
+): Promise<void> {
   const now = Date.now();
 
-  runImmediateTransaction(handle.sqlite, () => {
-    getOwnedBoardRow(handle, userId, boardId);
-    const result = handle.sqlite
-      .prepare('DELETE FROM tiles WHERE id = ? AND board_id = ?')
-      .run(tileId, boardId);
+  await runImmediateTransaction(handle.client, async (tx) => {
+    await getOwnedBoardRow(tx, userId, boardId);
+    const result = await execSql(
+      tx,
+      'DELETE FROM tiles WHERE id = ? AND board_id = ?',
+      [tileId, boardId],
+    );
 
-    if (result.changes === 0) {
+    if (result.rowsAffected === 0) {
       throw new BoardServiceError(
         'TILE_NOT_FOUND',
         'No se encontró el enlace.',
@@ -643,9 +700,10 @@ export function deleteTile(
       );
     }
 
-    handle.sqlite
-      .prepare('UPDATE boards SET updated_at = ? WHERE id = ?')
-      .run(now, boardId);
+    await execSql(tx, 'UPDATE boards SET updated_at = ? WHERE id = ?', [
+      now,
+      boardId,
+    ]);
   });
 }
 
@@ -653,7 +711,7 @@ export function deleteTile(
  * Mueve un tile a una celda vacía o intercambia posiciones si la celda destino
  * ya está ocupada (drag & drop atómico).
  */
-export function moveOrSwapTile(
+export async function moveOrSwapTile(
   handle: DatabaseHandle,
   userId: string,
   boardId: string,
@@ -662,17 +720,19 @@ export function moveOrSwapTile(
     targetRow: number;
     targetCol: number;
   },
-): BoardItem {
+): Promise<BoardItem> {
   const now = Date.now();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    const board = getOwnedBoardRow(handle, userId, boardId);
+  return runImmediateTransaction(handle.client, async (tx) => {
+    const board = await getOwnedBoardRow(tx, userId, boardId);
+    const boardCols = Number(board.cols);
+    const boardRows = Number(board.rows);
 
     if (
       input.targetRow < 0 ||
-      input.targetRow >= board.rows ||
+      input.targetRow >= boardRows ||
       input.targetCol < 0 ||
-      input.targetCol >= board.cols
+      input.targetCol >= boardCols
     ) {
       throw new BoardServiceError(
         'CELL_OUT_OF_BOUNDS',
@@ -681,9 +741,11 @@ export function moveOrSwapTile(
       );
     }
 
-    const source = handle.sqlite
-      .prepare('SELECT * FROM tiles WHERE id = ? AND board_id = ?')
-      .get(input.tileId, boardId) as RawTileRow | undefined;
+    const source = await queryOne<RawTileRow>(
+      tx,
+      'SELECT * FROM tiles WHERE id = ? AND board_id = ?',
+      [input.tileId, boardId],
+    );
 
     if (!source) {
       throw new BoardServiceError(
@@ -693,46 +755,48 @@ export function moveOrSwapTile(
       );
     }
 
-    if (
-      source.row_index === input.targetRow &&
-      source.col_index === input.targetCol
-    ) {
-      return getUserBoard(handle, userId, boardId);
+    const srcRow = Number(source.row_index);
+    const srcCol = Number(source.col_index);
+
+    if (srcRow === input.targetRow && srcCol === input.targetCol) {
+      const tiles = await getBoardTilesRows(tx, boardId);
+      return mapBoard(board, tiles);
     }
 
-    const target = handle.sqlite
-      .prepare(
-        'SELECT * FROM tiles WHERE board_id = ? AND row_index = ? AND col_index = ?',
-      )
-      .get(boardId, input.targetRow, input.targetCol) as RawTileRow | undefined;
-
-    const updatePos = handle.sqlite.prepare(
-      'UPDATE tiles SET row_index = ?, col_index = ?, position = ? WHERE id = ? AND board_id = ?',
+    const target = await queryOne<RawTileRow>(
+      tx,
+      'SELECT * FROM tiles WHERE board_id = ? AND row_index = ? AND col_index = ?',
+      [boardId, input.targetRow, input.targetCol],
     );
 
     if (target) {
-      updatePos.run(
-        source.row_index,
-        source.col_index,
-        source.row_index * board.cols + source.col_index,
-        target.id,
-        boardId,
+      await execSql(
+        tx,
+        'UPDATE tiles SET row_index = ?, col_index = ?, position = ? WHERE id = ? AND board_id = ?',
+        [srcRow, srcCol, srcRow * boardCols + srcCol, target.id, boardId],
       );
     }
 
-    updatePos.run(
-      input.targetRow,
-      input.targetCol,
-      input.targetRow * board.cols + input.targetCol,
-      source.id,
-      boardId,
+    await execSql(
+      tx,
+      'UPDATE tiles SET row_index = ?, col_index = ?, position = ? WHERE id = ? AND board_id = ?',
+      [
+        input.targetRow,
+        input.targetCol,
+        input.targetRow * boardCols + input.targetCol,
+        source.id,
+        boardId,
+      ],
     );
 
-    handle.sqlite
-      .prepare('UPDATE boards SET updated_at = ? WHERE id = ?')
-      .run(now, boardId);
+    await execSql(tx, 'UPDATE boards SET updated_at = ? WHERE id = ?', [
+      now,
+      boardId,
+    ]);
 
-    return getUserBoard(handle, userId, boardId);
+    const updated = await getOwnedBoardRow(tx, userId, boardId);
+    const tiles = await getBoardTilesRows(tx, boardId);
+    return mapBoard(updated, tiles);
   });
 }
 
@@ -740,22 +804,22 @@ export function moveOrSwapTile(
  * Carga un tablero público por share_slug en modo solo lectura.
  * Devuelve null si no existe o si is_public = 0 (nunca expone tableros privados).
  */
-export function getPublicBoardBySlug(
+export async function getPublicBoardBySlug(
   handle: DatabaseHandle,
   shareSlug: string,
-): (BoardItem & { ownerUsername: string }) | null {
-  const row = handle.sqlite
-    .prepare(
-      `SELECT b.*, u.username AS owner_username
-       FROM boards b
-       JOIN users u ON u.id = b.user_id
-       WHERE b.share_slug = ? AND b.is_public = 1`,
-    )
-    .get(shareSlug) as (RawBoardRow & { owner_username: string }) | undefined;
+): Promise<(BoardItem & { ownerUsername: string }) | null> {
+  const row = await queryOne<RawBoardRow & { owner_username: string }>(
+    handle.client,
+    `SELECT b.*, u.username AS owner_username
+     FROM boards b
+     JOIN users u ON u.id = b.user_id
+     WHERE b.share_slug = ? AND b.is_public = 1`,
+    [shareSlug],
+  );
 
   if (!row) return null;
 
-  const tiles = getBoardTilesRows(handle, row.id);
+  const tiles = await getBoardTilesRows(handle.client, row.id);
   return {
     ...mapBoard(row, tiles),
     ownerUsername: row.owner_username,

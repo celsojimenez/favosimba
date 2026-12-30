@@ -3,8 +3,8 @@ import { getDatabase } from '@/db';
 import { expireStaleReservations } from '@/lib/authService';
 
 export async function GET() {
-  const handle = getDatabase();
-  const expiredCleaned = expireStaleReservations(handle.sqlite);
+  const handle = await getDatabase();
+  const expiredCleaned = await expireStaleReservations(handle.client);
   return NextResponse.json({
     ok: true,
     timestamp: Date.now(),

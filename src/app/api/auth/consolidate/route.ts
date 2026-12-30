@@ -30,9 +30,9 @@ export async function POST(req: Request) {
 
     const raw = await readJsonBody(req);
     const body = consolidateBodySchema.parse(raw);
-    const handle = getDatabase();
+    const handle = await getDatabase();
 
-    const result = consolidateReservation(handle, {
+    const result = await consolidateReservation(handle, {
       reservationId: session.sub,
       draftSessionId: session.draftSessionId,
       board: body.board,

@@ -22,8 +22,8 @@ export async function PATCH(req: Request, ctx: RouteContext) {
     const { boardId, tileId } = await ctx.params;
     const raw = await readJsonBody(req);
     const body = updateTileBodySchema.parse(raw);
-    const handle = getDatabase();
-    const tile = updateTile(handle, auth.userId, boardId, tileId, body);
+    const handle = await getDatabase();
+    const tile = await updateTile(handle, auth.userId, boardId, tileId, body);
     return NextResponse.json({ tile });
   } catch (err) {
     return handleApiError(err);
@@ -39,8 +39,8 @@ export async function DELETE(req: Request, ctx: RouteContext) {
 
   try {
     const { boardId, tileId } = await ctx.params;
-    const handle = getDatabase();
-    deleteTile(handle, auth.userId, boardId, tileId);
+    const handle = await getDatabase();
+    await deleteTile(handle, auth.userId, boardId, tileId);
     return NextResponse.json({ ok: true });
   } catch (err) {
     return handleApiError(err);

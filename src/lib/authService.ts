@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
-import type Database from 'better-sqlite3';
-import { runImmediateTransaction, type DatabaseHandle } from '@/db';
+import {
+  execSql,
+  queryOne,
+  runImmediateTransaction,
+  type DatabaseHandle,
+  type SqlExecutor,
+} from '@/db';
 import {
   getRecycleCooldownMs,
   getReservationTtlMs,
@@ -101,21 +106,21 @@ export type AuthStatusResult =
  * cualquier reserva vencida pasa a EXPIRED limpiando por completo pin_hash
  * y draft_session_id para que jamás se filtren al siguiente usuario.
  */
-export function expireStaleReservations(
-  sqlite: Database.Database,
+export async function expireStaleReservations(
+  executor: SqlExecutor,
   now: number = Date.now(),
-): number {
-  const result = sqlite
-    .prepare(
-      `UPDATE username_reservations
-       SET status = 'EXPIRED',
-           pin_hash = NULL,
-           draft_session_id = NULL,
-           released_at = ?
-       WHERE status = 'RESERVED' AND expires_at <= ?`,
-    )
-    .run(now, now);
-  return result.changes;
+): Promise<number> {
+  const result = await execSql(
+    executor,
+    `UPDATE username_reservations
+     SET status = 'EXPIRED',
+         pin_hash = NULL,
+         draft_session_id = NULL,
+         released_at = ?
+     WHERE status = 'RESERVED' AND expires_at <= ?`,
+    [now, now],
+  );
+  return result.rowsAffected;
 }
 
 interface AllocatedUsername {
@@ -126,47 +131,47 @@ interface AllocatedUsername {
 }
 
 /**
- * DEBE invocarse dentro de una transacción BEGIN IMMEDIATE.
+ * DEBE invocarse dentro de una transacción de escritura (BEGIN IMMEDIATE).
  * 1. Libera reservas expiradas (limpiando pin_hash y draft_session_id).
  * 2. Busca el menor seq_number EXPIRED libre para esa palabra (respetando cooldown).
  * 3. Si no hay huecos, incrementa word_counters.last_number atómicamente.
  * 4. Verifica que el candidato no exista ni en users ni en reservas activas.
  */
-function allocateUsernameTx(
-  sqlite: Database.Database,
+async function allocateUsernameTx(
+  tx: SqlExecutor,
   word: CatalogWord,
   now: number,
   cooldownMs: number,
-): AllocatedUsername {
-  expireStaleReservations(sqlite, now);
+): Promise<AllocatedUsername> {
+  await expireStaleReservations(tx, now);
 
   const recycleCutoff = now - cooldownMs;
-  const expiredCandidate = sqlite
-    .prepare(
-      `SELECT r.id, r.seq_number
-       FROM username_reservations r
-       WHERE r.word = ?
-         AND r.status = 'EXPIRED'
-         AND (r.released_at IS NULL OR r.released_at <= ?)
-         AND NOT EXISTS (
-           SELECT 1 FROM users u WHERE u.username = r.username
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM username_reservations active
-           WHERE active.username = r.username AND active.status = 'RESERVED'
-         )
-       ORDER BY r.seq_number ASC
-       LIMIT 1`,
-    )
-    .get(word, recycleCutoff) as { id: string; seq_number: number } | undefined;
+  const expiredCandidate = await queryOne<{ id: string; seq_number: number }>(
+    tx,
+    `SELECT r.id, r.seq_number
+     FROM username_reservations r
+     WHERE r.word = ?
+       AND r.status = 'EXPIRED'
+       AND (r.released_at IS NULL OR r.released_at <= ?)
+       AND NOT EXISTS (
+         SELECT 1 FROM users u WHERE u.username = r.username
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM username_reservations active
+         WHERE active.username = r.username AND active.status = 'RESERVED'
+       )
+     ORDER BY r.seq_number ASC
+     LIMIT 1`,
+    [word, recycleCutoff],
+  );
 
   if (expiredCandidate) {
     // Eliminamos la fila expirada reciclada para mantener un único registro limpio
-    sqlite
-      .prepare('DELETE FROM username_reservations WHERE id = ?')
-      .run(expiredCandidate.id);
+    await execSql(tx, 'DELETE FROM username_reservations WHERE id = ?', [
+      expiredCandidate.id,
+    ]);
 
-    const seqNumber = expiredCandidate.seq_number;
+    const seqNumber = Number(expiredCandidate.seq_number);
     return {
       username: `${word}${seqNumber}`,
       word,
@@ -175,23 +180,32 @@ function allocateUsernameTx(
     };
   }
 
-  const hasUser = sqlite.prepare('SELECT 1 FROM users WHERE username = ?');
-  const hasActive = sqlite.prepare(
-    `SELECT 1 FROM username_reservations WHERE username = ? AND status = 'RESERVED'`,
-  );
-  const bumpCounter = sqlite.prepare(
-    `INSERT INTO word_counters (word, last_number)
-     VALUES (?, 1)
-     ON CONFLICT(word) DO UPDATE SET last_number = last_number + 1
-     RETURNING last_number`,
-  );
-
   // Bucle de seguridad ante datos preexistentes en users sin contador sincronizado
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    const row = bumpCounter.get(word) as { last_number: number };
-    const seqNumber = row.last_number;
+    const row = await queryOne<{ last_number: number }>(
+      tx,
+      `INSERT INTO word_counters (word, last_number)
+       VALUES (?, 1)
+       ON CONFLICT(word) DO UPDATE SET last_number = last_number + 1
+       RETURNING last_number`,
+      [word],
+    );
+    const seqNumber = Number(row?.last_number ?? 1);
     const candidate = `${word}${seqNumber}`;
-    if (!hasUser.get(candidate) && !hasActive.get(candidate)) {
+
+    const existingUser = await queryOne(
+      tx,
+      'SELECT 1 FROM users WHERE username = ?',
+      [candidate],
+    );
+    if (existingUser) continue;
+
+    const existingActive = await queryOne(
+      tx,
+      `SELECT 1 FROM username_reservations WHERE username = ? AND status = 'RESERVED'`,
+      [candidate],
+    );
+    if (!existingActive) {
       return {
         username: candidate,
         word,
@@ -234,29 +248,28 @@ export async function reserveUsername(
   const reservationId = crypto.randomUUID();
   const expiresAt = now + ttlMs;
 
-  return runImmediateTransaction(handle.sqlite, () => {
+  return runImmediateTransaction(handle.client, async (tx) => {
     if (opts.previousReservationId) {
-      handle.sqlite
-        .prepare(
-          `UPDATE username_reservations
-           SET status = 'EXPIRED',
-               pin_hash = NULL,
-               draft_session_id = NULL,
-               released_at = ?
-           WHERE id = ? AND status = 'RESERVED'`,
-        )
-        .run(now, opts.previousReservationId);
+      await execSql(
+        tx,
+        `UPDATE username_reservations
+         SET status = 'EXPIRED',
+             pin_hash = NULL,
+             draft_session_id = NULL,
+             released_at = ?
+         WHERE id = ? AND status = 'RESERVED'`,
+        [now, opts.previousReservationId],
+      );
     }
 
-    const allocated = allocateUsernameTx(handle.sqlite, chosenWord, now, cooldownMs);
+    const allocated = await allocateUsernameTx(tx, chosenWord, now, cooldownMs);
 
-    handle.sqlite
-      .prepare(
-        `INSERT INTO username_reservations
-         (id, username, word, seq_number, pin_hash, draft_session_id, status, expires_at, released_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'RESERVED', ?, NULL, ?)`,
-      )
-      .run(
+    await execSql(
+      tx,
+      `INSERT INTO username_reservations
+       (id, username, word, seq_number, pin_hash, draft_session_id, status, expires_at, released_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'RESERVED', ?, NULL, ?)`,
+      [
         reservationId,
         allocated.username,
         allocated.word,
@@ -265,7 +278,8 @@ export async function reserveUsername(
         draftSessionId,
         expiresAt,
         now,
-      );
+      ],
+    );
 
     return {
       reservationId,
@@ -300,15 +314,17 @@ export async function swapReservationWord(
   let draftSessionId = opts.currentDraftSessionId;
 
   if (opts.currentReservationId) {
-    const existing = handle.sqlite
-      .prepare(
-        `SELECT word, draft_session_id, status
-         FROM username_reservations
-         WHERE id = ?`,
-      )
-      .get(opts.currentReservationId) as
-      | { word: string; draft_session_id: string | null; status: string }
-      | undefined;
+    const existing = await queryOne<{
+      word: string;
+      draft_session_id: string | null;
+      status: string;
+    }>(
+      handle.client,
+      `SELECT word, draft_session_id, status
+       FROM username_reservations
+       WHERE id = ?`,
+      [opts.currentReservationId],
+    );
 
     if (existing) {
       previousWord = existing.word;
@@ -336,7 +352,7 @@ export async function swapReservationWord(
   });
 }
 
-export function consolidateReservation(
+export async function consolidateReservation(
   handle: DatabaseHandle,
   opts: {
     reservationId: string;
@@ -344,30 +360,28 @@ export function consolidateReservation(
     board: BoardDraftInput;
     now?: number;
   },
-): ConsolidationResult {
+): Promise<ConsolidationResult> {
   const now = opts.now ?? Date.now();
 
-  return runImmediateTransaction(handle.sqlite, () => {
-    expireStaleReservations(handle.sqlite, now);
+  return runImmediateTransaction(handle.client, async (tx) => {
+    await expireStaleReservations(tx, now);
 
-    const reservation = handle.sqlite
-      .prepare(
-        `SELECT id, username, word, seq_number, pin_hash, draft_session_id, status, expires_at
-         FROM username_reservations
-         WHERE id = ?`,
-      )
-      .get(opts.reservationId) as
-      | {
-          id: string;
-          username: string;
-          word: string;
-          seq_number: number;
-          pin_hash: string | null;
-          draft_session_id: string | null;
-          status: 'RESERVED' | 'CONFIRMED' | 'EXPIRED';
-          expires_at: number;
-        }
-      | undefined;
+    const reservation = await queryOne<{
+      id: string;
+      username: string;
+      word: string;
+      seq_number: number;
+      pin_hash: string | null;
+      draft_session_id: string | null;
+      status: 'RESERVED' | 'CONFIRMED' | 'EXPIRED';
+      expires_at: number;
+    }>(
+      tx,
+      `SELECT id, username, word, seq_number, pin_hash, draft_session_id, status, expires_at
+       FROM username_reservations
+       WHERE id = ?`,
+      [opts.reservationId],
+    );
 
     if (!reservation) {
       throw new AuthServiceError(
@@ -377,7 +391,10 @@ export function consolidateReservation(
       );
     }
 
-    if (reservation.status === 'EXPIRED' || reservation.expires_at <= now) {
+    if (
+      reservation.status === 'EXPIRED' ||
+      Number(reservation.expires_at) <= now
+    ) {
       throw new AuthServiceError(
         'RESERVATION_EXPIRED',
         'Tu reserva temporal ha caducado y se ha liberado el usuario. Tu borrador sigue intacto; genera un usuario nuevo para guardar.',
@@ -409,19 +426,19 @@ export function consolidateReservation(
     const shareSlug = crypto.randomBytes(12).toString('base64url');
 
     try {
-      handle.sqlite
-        .prepare(
-          `INSERT INTO users (id, username, word, seq_number, pin_hash, failed_attempts, locked_until, created_at)
-           VALUES (?, ?, ?, ?, ?, 0, NULL, ?)`,
-        )
-        .run(
+      await execSql(
+        tx,
+        `INSERT INTO users (id, username, word, seq_number, pin_hash, failed_attempts, locked_until, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, NULL, ?)`,
+        [
           userId,
           reservation.username,
           reservation.word,
-          reservation.seq_number,
+          Number(reservation.seq_number),
           reservation.pin_hash,
           now,
-        );
+        ],
+      );
     } catch {
       throw new AuthServiceError(
         'USERNAME_CONFLICT',
@@ -430,13 +447,12 @@ export function consolidateReservation(
       );
     }
 
-    handle.sqlite
-      .prepare(
-        `INSERT INTO boards
-         (id, user_id, title, share_slug, is_public, theme, cols, rows, position, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-      )
-      .run(
+    await execSql(
+      tx,
+      `INSERT INTO boards
+       (id, user_id, title, share_slug, is_public, theme, cols, rows, position, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      [
         boardId,
         userId,
         opts.board.title,
@@ -447,40 +463,41 @@ export function consolidateReservation(
         opts.board.rows,
         now,
         now,
-      );
-
-    const insertTile = handle.sqlite.prepare(
-      `INSERT INTO tiles
-       (id, board_id, title, url, icon_type, icon_value, color, row_index, col_index, position)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ],
     );
 
     for (const tile of opts.board.tiles) {
-      insertTile.run(
-        crypto.randomUUID(),
-        boardId,
-        tile.title,
-        tile.url,
-        tile.iconType,
-        tile.iconValue,
-        tile.color,
-        tile.rowIndex,
-        tile.colIndex,
-        tile.position,
+      await execSql(
+        tx,
+        `INSERT INTO tiles
+         (id, board_id, title, url, icon_type, icon_value, color, row_index, col_index, position)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          boardId,
+          tile.title,
+          tile.url,
+          tile.iconType,
+          tile.iconValue,
+          tile.color,
+          tile.rowIndex,
+          tile.colIndex,
+          tile.position,
+        ],
       );
     }
 
     // Cerramos la reserva limpiando pin_hash y draft_session_id (solo viven en users)
-    handle.sqlite
-      .prepare(
-        `UPDATE username_reservations
-         SET status = 'CONFIRMED',
-             pin_hash = NULL,
-             draft_session_id = NULL,
-             released_at = ?
-         WHERE id = ?`,
-      )
-      .run(now, reservation.id);
+    await execSql(
+      tx,
+      `UPDATE username_reservations
+       SET status = 'CONFIRMED',
+           pin_hash = NULL,
+           draft_session_id = NULL,
+           released_at = ?
+       WHERE id = ?`,
+      [now, reservation.id],
+    );
 
     return {
       userId,
@@ -504,23 +521,21 @@ export async function loginWithPin(
   const now = opts.now ?? Date.now();
   const normalizedUsername = opts.username.trim().toLowerCase();
 
-  const user = handle.sqlite
-    .prepare(
-      `SELECT id, username, word, seq_number, pin_hash, failed_attempts, locked_until
-       FROM users
-       WHERE username = ?`,
-    )
-    .get(normalizedUsername) as
-    | {
-        id: string;
-        username: string;
-        word: string;
-        seq_number: number;
-        pin_hash: string;
-        failed_attempts: number;
-        locked_until: number | null;
-      }
-    | undefined;
+  const user = await queryOne<{
+    id: string;
+    username: string;
+    word: string;
+    seq_number: number;
+    pin_hash: string;
+    failed_attempts: number;
+    locked_until: number | null;
+  }>(
+    handle.client,
+    `SELECT id, username, word, seq_number, pin_hash, failed_attempts, locked_until
+     FROM users
+     WHERE username = ?`,
+    [normalizedUsername],
+  );
 
   if (!user) {
     throw new AuthServiceError(
@@ -530,10 +545,13 @@ export async function loginWithPin(
     );
   }
 
-  if (user.locked_until && user.locked_until > now) {
+  const lockedUntilMs =
+    user.locked_until !== null ? Number(user.locked_until) : null;
+
+  if (lockedUntilMs && lockedUntilMs > now) {
     const retryAfterSeconds = Math.max(
       1,
-      Math.ceil((user.locked_until - now) / 1000),
+      Math.ceil((lockedUntilMs - now) / 1000),
     );
     throw new AuthServiceError(
       'ACCOUNT_LOCKED',
@@ -545,17 +563,17 @@ export async function loginWithPin(
 
   const valid = await verifyPin(opts.pin, user.pin_hash);
   if (!valid) {
-    const nextFailed = user.failed_attempts + 1;
+    const nextFailed = Number(user.failed_attempts) + 1;
     const backoffMs = computeLoginBackoffMs(nextFailed);
     const lockedUntil = backoffMs > 0 ? now + backoffMs : null;
 
-    handle.sqlite
-      .prepare(
-        `UPDATE users
-         SET failed_attempts = ?, locked_until = ?
-         WHERE id = ?`,
-      )
-      .run(nextFailed, lockedUntil, user.id);
+    await execSql(
+      handle.client,
+      `UPDATE users
+       SET failed_attempts = ?, locked_until = ?
+       WHERE id = ?`,
+      [nextFailed, lockedUntil, user.id],
+    );
 
     if (backoffMs > 0) {
       const retryAfterSeconds = Math.ceil(backoffMs / 1000);
@@ -574,51 +592,49 @@ export async function loginWithPin(
     );
   }
 
-  if (user.failed_attempts > 0 || user.locked_until !== null) {
-    handle.sqlite
-      .prepare(
-        `UPDATE users
-         SET failed_attempts = 0, locked_until = NULL
-         WHERE id = ?`,
-      )
-      .run(user.id);
+  if (Number(user.failed_attempts) > 0 || lockedUntilMs !== null) {
+    await execSql(
+      handle.client,
+      `UPDATE users
+       SET failed_attempts = 0, locked_until = NULL
+       WHERE id = ?`,
+      [user.id],
+    );
   }
 
   return {
     userId: user.id,
     username: user.username,
     word: user.word,
-    seqNumber: user.seq_number,
+    seqNumber: Number(user.seq_number),
   };
 }
 
-export function getAuthStatus(
+export async function getAuthStatus(
   handle: DatabaseHandle,
   session: SessionPayload | null,
   now: number = Date.now(),
-): AuthStatusResult {
-  expireStaleReservations(handle.sqlite, now);
+): Promise<AuthStatusResult> {
+  await expireStaleReservations(handle.client, now);
 
   if (!session) {
     return { state: 'anonymous' };
   }
 
   if (session.kind === 'reservation') {
-    const row = handle.sqlite
-      .prepare(
-        `SELECT id, username, word, seq_number, expires_at
-         FROM username_reservations
-         WHERE id = ? AND status = 'RESERVED' AND expires_at > ?`,
-      )
-      .get(session.sub, now) as
-      | {
-          id: string;
-          username: string;
-          word: string;
-          seq_number: number;
-          expires_at: number;
-        }
-      | undefined;
+    const row = await queryOne<{
+      id: string;
+      username: string;
+      word: string;
+      seq_number: number;
+      expires_at: number;
+    }>(
+      handle.client,
+      `SELECT id, username, word, seq_number, expires_at
+       FROM username_reservations
+       WHERE id = ? AND status = 'RESERVED' AND expires_at > ?`,
+      [session.sub, now],
+    );
 
     if (!row) return { state: 'anonymous' };
 
@@ -627,27 +643,25 @@ export function getAuthStatus(
       reservationId: row.id,
       username: row.username,
       word: row.word,
-      seqNumber: row.seq_number,
-      expiresAt: row.expires_at,
+      seqNumber: Number(row.seq_number),
+      expiresAt: Number(row.expires_at),
     };
   }
 
-  const user = handle.sqlite
-    .prepare(
-      `SELECT u.id, u.username, u.word, u.seq_number,
-              (SELECT COUNT(*) FROM boards b WHERE b.user_id = u.id) AS board_count
-       FROM users u
-       WHERE u.id = ?`,
-    )
-    .get(session.sub) as
-    | {
-        id: string;
-        username: string;
-        word: string;
-        seq_number: number;
-        board_count: number;
-      }
-    | undefined;
+  const user = await queryOne<{
+    id: string;
+    username: string;
+    word: string;
+    seq_number: number;
+    board_count: number;
+  }>(
+    handle.client,
+    `SELECT u.id, u.username, u.word, u.seq_number,
+            (SELECT COUNT(*) FROM boards b WHERE b.user_id = u.id) AS board_count
+     FROM users u
+     WHERE u.id = ?`,
+    [session.sub],
+  );
 
   if (!user) return { state: 'anonymous' };
 
@@ -656,7 +670,7 @@ export function getAuthStatus(
     userId: user.id,
     username: user.username,
     word: user.word,
-    seqNumber: user.seq_number,
-    boardCount: user.board_count,
+    seqNumber: Number(user.seq_number),
+    boardCount: Number(user.board_count),
   };
 }

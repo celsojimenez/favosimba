@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createDatabaseHandle, type DatabaseHandle } from '@/db';
+import { createDatabaseHandle, queryOne, type DatabaseHandle } from '@/db';
 import {
   AuthServiceError,
   consolidateReservation,
@@ -14,12 +14,12 @@ import {
 describe('Rate limit 60 req/min por IP y backoff suave por username', () => {
   let handle: DatabaseHandle;
 
-  beforeEach(() => {
-    handle = createDatabaseHandle(':memory:');
+  beforeEach(async () => {
+    handle = await createDatabaseHandle(':memory:');
   });
 
   afterEach(() => {
-    handle.sqlite.close();
+    handle.client.close();
   });
 
   it('permite 60 peticiones por minuto desde la misma IP de aula y bloquea la 61.ª', () => {
@@ -53,7 +53,7 @@ describe('Rate limit 60 req/min por IP y backoff suave por username', () => {
     const r1 = await reserveUsername(handle, { word: 'zorro', bcryptCost: 4 });
     const r2 = await reserveUsername(handle, { word: 'zorro', bcryptCost: 4 });
 
-    consolidateReservation(handle, {
+    await consolidateReservation(handle, {
       reservationId: r1.reservationId,
       board: {
         title: 'Tablero 1',
@@ -64,7 +64,7 @@ describe('Rate limit 60 req/min por IP y backoff suave por username', () => {
         tiles: [],
       },
     });
-    consolidateReservation(handle, {
+    await consolidateReservation(handle, {
       reservationId: r2.reservationId,
       board: {
         title: 'Tablero 2',
@@ -112,10 +112,15 @@ describe('Rate limit 60 req/min por IP y backoff suave por username', () => {
     });
     expect(unlocked.username).toBe(r1.username);
 
-    const row = handle.sqlite
-      .prepare('SELECT failed_attempts, locked_until FROM users WHERE username = ?')
-      .get(r1.username) as { failed_attempts: number; locked_until: number | null };
-    expect(row.failed_attempts).toBe(0);
-    expect(row.locked_until).toBeNull();
+    const row = await queryOne<{
+      failed_attempts: number;
+      locked_until: number | null;
+    }>(
+      handle.client,
+      'SELECT failed_attempts, locked_until FROM users WHERE username = ?',
+      [r1.username],
+    );
+    expect(Number(row?.failed_attempts)).toBe(0);
+    expect(row?.locked_until).toBeNull();
   });
 });

@@ -17,8 +17,8 @@ export async function GET(req: Request) {
   if (auth instanceof NextResponse) return auth;
 
   try {
-    const handle = getDatabase();
-    const boards = listUserBoards(handle, auth.userId);
+    const handle = await getDatabase();
+    const boards = await listUserBoards(handle, auth.userId);
     return NextResponse.json({ boards });
   } catch (err) {
     return handleApiError(err);
@@ -35,8 +35,8 @@ export async function POST(req: Request) {
   try {
     const raw = await readJsonBody(req);
     const body = createBoardBodySchema.parse(raw);
-    const handle = getDatabase();
-    const board = createBoard(handle, auth.userId, body);
+    const handle = await getDatabase();
+    const board = await createBoard(handle, auth.userId, body);
     return NextResponse.json({ board }, { status: 201 });
   } catch (err) {
     return handleApiError(err);

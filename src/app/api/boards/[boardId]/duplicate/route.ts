@@ -18,8 +18,8 @@ export async function POST(req: Request, ctx: RouteContext) {
 
   try {
     const { boardId } = await ctx.params;
-    const handle = getDatabase();
-    const board = duplicateBoard(handle, auth.userId, boardId);
+    const handle = await getDatabase();
+    const board = await duplicateBoard(handle, auth.userId, boardId);
     return NextResponse.json({ board }, { status: 201 });
   } catch (err) {
     return handleApiError(err);

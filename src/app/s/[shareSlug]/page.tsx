@@ -13,7 +13,7 @@ type PageProps = {
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { shareSlug } = await params;
-  const board = getPublicBoardBySlug(getDatabase(), shareSlug);
+  const board = await getPublicBoardBySlug(await getDatabase(), shareSlug);
   if (!board) {
     return { title: 'Tablero no disponible — Favosimba' };
   }
@@ -25,7 +25,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 
 export default async function SharedBoardPage({ params }: PageProps) {
   const { shareSlug } = await params;
-  const board = getPublicBoardBySlug(getDatabase(), shareSlug);
+  const board = await getPublicBoardBySlug(await getDatabase(), shareSlug);
 
   if (!board) {
     notFound();

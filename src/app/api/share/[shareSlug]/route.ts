@@ -10,8 +10,8 @@ export async function GET(req: Request, ctx: RouteContext) {
   if (limited) return limited;
 
   const { shareSlug } = await ctx.params;
-  const handle = getDatabase();
-  const board = getPublicBoardBySlug(handle, shareSlug);
+  const handle = await getDatabase();
+  const board = await getPublicBoardBySlug(handle, shareSlug);
 
   if (!board) {
     return NextResponse.json(

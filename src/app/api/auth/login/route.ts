@@ -17,7 +17,7 @@ export async function POST(req: Request) {
   try {
     const raw = await readJsonBody(req);
     const body = loginBodySchema.parse(raw);
-    const handle = getDatabase();
+    const handle = await getDatabase();
 
     const user = await loginWithPin(handle, {
       username: body.username,
@@ -25,7 +25,7 @@ export async function POST(req: Request) {
     });
 
     const importedBoard = body.draftBoard
-      ? importDraftBoardAsFirst(handle, user.userId, body.draftBoard)
+      ? await importDraftBoardAsFirst(handle, user.userId, body.draftBoard)
       : null;
 
     const token = createSessionToken(

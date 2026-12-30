@@ -18,7 +18,7 @@ export async function POST(req: Request) {
     const raw = await readJsonBody(req).catch(() => ({}));
     const body = reserveBodySchema.parse(raw);
     const currentSession = getSessionFromRequest(req);
-    const handle = getDatabase();
+    const handle = await getDatabase();
     const ttlMs = getReservationTtlMs();
 
     const result = await reserveUsername(handle, {
